@@ -432,6 +432,252 @@ def build_mixed(source_id: Optional[int] = None, *, if_index: int = DEFAULT_IF_I
     )
 
 
+# ---------------------------------------------------------------------------
+# Evidence / 逐包复核 demos
+# ---------------------------------------------------------------------------
+
+#: Template 256 version 1: INPUT_SNMP(4) + 64-bit IN_BYTES(8) -> record 12 B.
+REVISION_V1_FIELDS = [
+    (nf.FIELD_INPUT_SNMP, 4),
+    (nf.FIELD_IN_BYTES, 8),
+]
+
+#: Template 256 version 2: SAME template id redefined after the old data.
+#: IN_BYTES is now 4 bytes and IN_PKTS(4) is appended; the record is still
+#: 12 bytes but the counter's offset/width/meaning layout has changed.
+REVISION_V2_FIELDS = [
+    (nf.FIELD_INPUT_SNMP, 4),
+    (nf.FIELD_IN_BYTES, 4),
+    (nf.FIELD_IN_PKTS, 4),
+]
+
+#: A template that only carries PROTOCOL: it can be parsed but cannot meter
+#: interface bytes because it lacks INPUT_SNMP(10) and IN_BYTES(0).
+PROTO_ONLY_FIELDS = [(nf.FIELD_PROTOCOL, 1)]
+
+UNKNOWN_TEMPLATE_ID = 257
+UNKNOWN_TEMPLATE_FIELDS = [(nf.FIELD_IPV4_SRC_ADDR, 4), (nf.FIELD_IN_BYTES, 8)]
+
+
+def _raw_step(seq: int, packet: bytes, label: str, delay: float = 0.0) -> Step:
+    return Step(seq=seq, label=label, packet=packet, delay_before=delay)
+
+
+def build_template_revision(source_id: Optional[int] = None, *,
+                            if_index: int = DEFAULT_IF_INDEX,
+                            byte_size: int = DEFAULT_BYTE_SIZE, **_: Any) -> ScenarioPlan:
+    """Template id 256 is re-versioned mid-stream; old packet keeps old proof."""
+    sid = _new_source_id(source_id)
+
+    t1 = nf.build_template_packet(
+        seq=1, source_id=sid,
+        template_id=DEFAULT_TEMPLATE_ID, fields=REVISION_V1_FIELDS,
+    )
+    d2 = nf.build_data_packet(
+        seq=2, source_id=sid,
+        records=[{nf.FIELD_INPUT_SNMP: if_index, nf.FIELD_IN_BYTES: byte_size}],
+        template_id=DEFAULT_TEMPLATE_ID, fields=REVISION_V1_FIELDS,
+    )
+    # Same template id, new field layout, advertised in packet seq=3.
+    t3 = nf.build_template_packet(
+        seq=3, source_id=sid,
+        template_id=DEFAULT_TEMPLATE_ID, fields=REVISION_V2_FIELDS,
+    )
+    d4 = nf.build_data_packet(
+        seq=4, source_id=sid,
+        records=[
+            {nf.FIELD_INPUT_SNMP: if_index,
+             nf.FIELD_IN_BYTES: byte_size * 2, nf.FIELD_IN_PKTS: 50},
+            {nf.FIELD_INPUT_SNMP: if_index + 10,
+             nf.FIELD_IN_BYTES: byte_size * 3, nf.FIELD_IN_PKTS: 70},
+        ],
+        template_id=DEFAULT_TEMPLATE_ID, fields=REVISION_V2_FIELDS,
+    )
+
+    return ScenarioPlan(
+        name="template_revision",
+        title="模板换版后查旧包（旧证据冻结当时字段定义）",
+        description=(
+            "seq=1 下发模板 256 v1（INPUT_SNMP 4B + IN_BYTES 8B）；seq=2 按 v1 计 "
+            f"{byte_size} 字节；seq=3 同一 Template ID 256 换版为 v2"
+            "（IN_BYTES 4B + IN_PKTS 4B）；seq=4 按 v2 上报两条记录（if "
+            f"{if_index}={2 * byte_size}、if {if_index + 10}={3 * byte_size}）。"
+            "查 seq=2 的证据必须仍是 v1 字段定义、模板所在包号 seq=1；"
+            "查 seq=4 则是 v2、模板包号 seq=3。"
+        ),
+        source_id=sid,
+        config={"gap_timeout_seconds": 2.0, "max_buffer_packets": 64,
+                "on_buffer_full": "seal_early",
+                "evidence_keep_packets": 50},
+        steps=[
+            _raw_step(1, t1, "template-256-v1-birth", 0.0),
+            _raw_step(2, d2, "data-under-template-v1-OLD-PACKET", 0.05),
+            _raw_step(3, t3, "template-256-v2-revision-same-id", 0.05),
+            _raw_step(4, d4, "data-under-template-v2-two-records", 0.05),
+        ],
+        settle={"kind": "drained", "timeout_seconds": 6.0},
+        expectations={
+            "confirmed_bytes_by_if": {
+                str(if_index): byte_size + 2 * byte_size,
+                str(if_index + 10): 3 * byte_size,
+            },
+            "confirmed_bytes_total": 6 * byte_size,
+            "old_packet_seq": 2,
+            "old_template_fields": [(10, 4), (0, 8)],
+            "old_template_birth_seq": 1,
+            "new_packet_seq": 4,
+            "new_template_fields": [(10, 4), (0, 4), (1, 4)],
+            "new_template_birth_seq": 3,
+            "sealed_sequences": [],
+            "unmetered_sequences": [],
+        },
+    )
+
+
+def build_partial_packet(source_id: Optional[int] = None, *,
+                         if_index: int = DEFAULT_IF_INDEX,
+                         byte_size: int = DEFAULT_BYTE_SIZE, **_: Any) -> ScenarioPlan:
+    """One datagram carries three Data FlowSets: one metered, two unmetered."""
+    sid = _new_source_id(source_id)
+
+    # seq=1: a single Template FlowSet containing two template records.
+    tfs = nf.encode_template_flowset([
+        (DEFAULT_TEMPLATE_ID, nf.DEFAULT_TEMPLATE_FIELDS),
+        (258, PROTO_ONLY_FIELDS),
+    ])
+    t1 = nf.build_packet(seq=1, source_id=sid, flowsets=[tfs], count=2)
+
+    # seq=2: ONE UDP payload with three independent Data FlowSets.
+    dfs_metered = nf.encode_data_flowset(
+        DEFAULT_TEMPLATE_ID,
+        [{nf.FIELD_INPUT_SNMP: if_index, nf.FIELD_IN_BYTES: byte_size}],
+        nf.DEFAULT_TEMPLATE_FIELDS,
+    )
+    dfs_proto = nf.encode_data_flowset(
+        258, [{nf.FIELD_PROTOCOL: 6}], PROTO_ONLY_FIELDS,
+    )
+    dfs_unknown = nf.encode_data_flowset(
+        UNKNOWN_TEMPLATE_ID,
+        [{nf.FIELD_IPV4_SRC_ADDR: 0x0A000001, nf.FIELD_IN_BYTES: byte_size * 9 + 99}],
+        UNKNOWN_TEMPLATE_FIELDS,
+    )
+    d2 = nf.build_packet(
+        seq=2, source_id=sid,
+        flowsets=[dfs_metered, dfs_proto, dfs_unknown],
+        count=3,
+    )
+
+    return ScenarioPlan(
+        name="partial_packet",
+        title="同包部分入账（同一包内三个 Data FlowSet，两种未计量原因）",
+        description=(
+            "seq=2 同一个 UDP 载荷内含三个 Data FlowSet：模板 256 的记录正常计量 "
+            f"{byte_size} 字节（入接口 {if_index}）；模板 258 只有 PROTOCOL 字段，"
+            "因缺 INPUT_SNMP/IN_BYTES 未计量；模板 257 从未下发，因 "
+            "no_template_for_id_257 未计量。同包可以部分入账，证据按 FlowSet "
+            "分别列出偏移、原始字节与原因。"
+        ),
+        source_id=sid,
+        config={"gap_timeout_seconds": 2.0, "max_buffer_packets": 64,
+                "on_buffer_full": "seal_early",
+                "evidence_keep_packets": 50},
+        steps=[
+            _raw_step(1, t1, "templates-256+258-in-one-flowset", 0.0),
+            _raw_step(2, d2, "ONE-packet-3-data-flowsets-partial-accounting", 0.08),
+        ],
+        settle={"kind": "drained", "timeout_seconds": 6.0},
+        expectations={
+            "confirmed_bytes": byte_size,
+            "packet_seq": 2,
+            "flowset_statuses": ["metered", "unmetered", "unmetered"],
+            "flowset_reasons": [
+                None,
+                "template_missing_input_if_or_in_bytes",
+                f"no_template_for_id_{UNKNOWN_TEMPLATE_ID}",
+            ],
+            "unmetered_sequences": [2],
+            "sealed_sequences": [],
+        },
+    )
+
+
+def build_evidence_retention(source_id: Optional[int] = None, *,
+                             if_index: int = DEFAULT_IF_INDEX,
+                             byte_size: int = DEFAULT_BYTE_SIZE, **_: Any) -> ScenarioPlan:
+    """N=4 retention: six ordered decoded packets -> only newest four kept."""
+    sid = _new_source_id(source_id)
+    fields = nf.DEFAULT_TEMPLATE_FIELDS
+    steps = [_template_step(1, sid, DEFAULT_TEMPLATE_ID, fields)]
+    for seq in range(2, 7):  # five data packets seq=2..6
+        steps.append(_data_step(
+            seq, sid, if_index, byte_size, DEFAULT_TEMPLATE_ID, fields, delay=0.02
+        ))
+    return ScenarioPlan(
+        name="evidence_retention",
+        title="逐包证据只留最近 N 个包（N=4），查旧包提示未留证",
+        description=(
+            "每路按解码顺序只保留最近 N 个进入按序解码的数据包证据。本场景 N=4，"
+            "共解码 seq=1..6 六个包（1 模板包 + 5 数据包），最终保留 seq=3,4,5,6；"
+            "查询 seq=2 返回 evidence_not_retained。"
+        ),
+        source_id=sid,
+        config={"gap_timeout_seconds": 2.0, "max_buffer_packets": 64,
+                "on_buffer_full": "seal_early",
+                "evidence_keep_packets": 4},
+        steps=steps,
+        settle={"kind": "drained", "timeout_seconds": 6.0},
+        expectations={
+            "evidence_keep_packets": 4,
+            "retained_sequences": [3, 4, 5, 6],
+            "missing_query_seq": 2,
+            "confirmed_bytes": 5 * byte_size,
+        },
+    )
+
+
+def build_evidence_live(source_id: Optional[int] = None, *,
+                       if_index: int = DEFAULT_IF_INDEX,
+                       byte_size: int = DEFAULT_BYTE_SIZE,
+                       packet_count: int = 40, **_: Any) -> ScenarioPlan:
+    """A slow-ish ordered stream used to query evidence while ingestion runs.
+
+    Template seq=1 then ``packet_count`` data packets seq=2..N+1 with a
+    50 ms inter-packet delay (~2 s of real UDP traffic). Evidence N=8 means
+    the retained window keeps moving; a concurrent query loop can observe
+    hits, evictions and uninterrupted accounting.
+    """
+    sid = _new_source_id(source_id)
+    fields = nf.DEFAULT_TEMPLATE_FIELDS
+    steps = [_template_step(1, sid, DEFAULT_TEMPLATE_ID, fields)]
+    last_seq = 1 + packet_count
+    for seq in range(2, last_seq + 1):
+        steps.append(_data_step(
+            seq, sid, if_index, byte_size, DEFAULT_TEMPLATE_ID, fields, delay=0.05
+        ))
+    return ScenarioPlan(
+        name="evidence_live",
+        title="查询期间持续收包入账（并发复核完整性）",
+        description=(
+            f"seq=1 模板后顺序发送 {packet_count} 个数据包（seq=2..{last_seq}，"
+            "每包间隔 50ms），证据 N=8。演示脚本在发送进行中并发查询证据："
+            "命中的证据必须结构完整、偏移/原始字节自洽，且字节持续入账。"
+        ),
+        source_id=sid,
+        config={"gap_timeout_seconds": 2.0, "max_buffer_packets": 64,
+                "on_buffer_full": "seal_early",
+                "evidence_keep_packets": 8},
+        steps=steps,
+        settle={"kind": "drained", "timeout_seconds": 12.0},
+        expectations={
+            "evidence_keep_packets": 8,
+            "data_packet_count": packet_count,
+            "last_seq": last_seq,
+            "retained_sequences": list(range(last_seq - 7, last_seq + 1)),
+            "confirmed_bytes": packet_count * byte_size,
+        },
+    )
+
+
 SCENARIO_BUILDERS: Dict[str, Any] = {
     "ordered": build_ordered,
     "duplicate": build_duplicate,
@@ -442,6 +688,10 @@ SCENARIO_BUILDERS: Dict[str, Any] = {
     "buffer_full_drop": build_buffer_full_drop,
     "buffer_full_seal": build_buffer_full_seal,
     "mixed": build_mixed,
+    "template_revision": build_template_revision,
+    "partial_packet": build_partial_packet,
+    "evidence_retention": build_evidence_retention,
+    "evidence_live": build_evidence_live,
 }
 
 SCENARIO_CHOICES = tuple(SCENARIO_BUILDERS.keys())

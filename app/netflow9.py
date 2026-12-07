@@ -92,18 +92,29 @@ class TemplateDef:
 @dataclass
 class TemplateFlowset:
     templates: List[TemplateDef]
+    #: Byte offset of the flowset header inside the UDP payload (0-based).
+    offset: int = 0
+    #: Declared flowset length in bytes (header + body + alignment padding).
+    declared_length: int = 0
 
 
 @dataclass
 class OptionsFlowset:
     body: bytes
+    offset: int = 0
+    declared_length: int = 0
 
 
 @dataclass
 class DataFlowset:
     template_id: int
-    #: Raw record bytes (flowset body minus the 4-byte flowset header).
+    #: Raw record bytes (flowset body minus the 4-byte flowset header;
+    #: may include the flowset's trailing alignment padding).
     body: bytes
+    #: Byte offset of the flowset header inside the UDP payload (0-based).
+    offset: int = 0
+    #: Declared flowset length in bytes (header + records + padding).
+    declared_length: int = 0
 
 
 Flowset = TemplateFlowset | OptionsFlowset | DataFlowset
@@ -179,14 +190,22 @@ def parse_packet(data: bytes) -> Packet:
 
         if fs_id == FLOWSET_TEMPLATE:
             templates = _parse_template_body(body)
-            flowsets.append(TemplateFlowset(templates))
+            flowsets.append(
+                TemplateFlowset(templates, offset=off, declared_length=fs_len)
+            )
         elif fs_id == FLOWSET_OPTIONS:
-            flowsets.append(OptionsFlowset(body=body))
+            flowsets.append(OptionsFlowset(
+                body=body, offset=off, declared_length=fs_len
+            ))
         elif fs_id >= TEMPLATE_ID_MIN:
-            flowsets.append(DataFlowset(template_id=fs_id, body=body))
+            flowsets.append(DataFlowset(
+                template_id=fs_id, body=body, offset=off, declared_length=fs_len
+            ))
         else:
             # Reserved flowset id (2..255): skip using the declared length.
-            flowsets.append(OptionsFlowset(body=body))
+            flowsets.append(OptionsFlowset(
+                body=body, offset=off, declared_length=fs_len
+            ))
 
         off += fs_len
 

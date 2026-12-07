@@ -33,6 +33,7 @@ class Settings:
     buffer_full_policy: str = os.getenv("BUFFER_FULL_POLICY", "seal_early")
     sweep_interval_seconds: float = _float("SWEEP_INTERVAL_MS", "50") / 1000.0
     list_cap: int = _int("LIST_CAP", 5000)
+    evidence_keep_packets: int = _int("EVIDENCE_KEEP_PACKETS", 100)
 
     def default_lane_config(self) -> LaneConfig:
         policy = self.buffer_full_policy
@@ -42,6 +43,7 @@ class Settings:
             gap_timeout_seconds=self.gap_timeout_seconds,
             max_buffer_packets=self.max_buffer_packets,
             on_buffer_full=policy,
+            evidence_keep_packets=self.evidence_keep_packets,
         )
         cfg.validate()
         return cfg

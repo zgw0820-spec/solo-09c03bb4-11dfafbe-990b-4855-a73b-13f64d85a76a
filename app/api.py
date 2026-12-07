@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import simulator
@@ -26,6 +27,7 @@ class LaneConfigRequest(BaseModel):
     gap_timeout_seconds: Optional[float] = Field(default=None, gt=0.0, le=86_400)
     max_buffer_packets: Optional[int] = Field(default=None, ge=1, le=100_000)
     on_buffer_full: Optional[str] = Field(default=None)
+    evidence_keep_packets: Optional[int] = Field(default=None, ge=1, le=100_000)
 
 
 class ResetRequest(BaseModel):
@@ -43,6 +45,7 @@ class ScenarioRequest(BaseModel):
     gap_timeout_seconds: Optional[float] = Field(default=None, gt=0.05, le=86_400)
     max_buffer_packets: Optional[int] = Field(default=None, ge=1, le=100_000)
     on_buffer_full: Optional[str] = Field(default=None)
+    evidence_keep_packets: Optional[int] = Field(default=None, ge=1, le=100_000)
     settle: bool = True
     settle_timeout_seconds: float = Field(default=8.0, gt=0.0, le=60.0)
 
@@ -96,6 +99,8 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
             "interfaces": "/api/interfaces",
             "lists": "/api/lists",
             "state": "/api/state",
+            "evidence": "/api/evidence/{sender_ip}/{source_id}/{seq}",
+            "evidence_index": "/api/evidence/{sender_ip}/{source_id}",
             "scenarios": "/api/simulate/scenarios",
             "send_scenario": "POST /api/simulate/scenario",
         }
@@ -117,6 +122,7 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
             "defaults": settings.default_lane_config().as_dict(),
             "sweep_interval_seconds": settings.sweep_interval_seconds,
             "list_cap": settings.list_cap,
+            "evidence_keep_packets": settings.evidence_keep_packets,
         }
 
     # ------------------------------------------------------------------
@@ -133,9 +139,12 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
             if req.on_buffer_full not in ("seal_early", "drop_excess"):
                 raise HTTPException(400, "on_buffer_full must be 'seal_early' or 'drop_excess'")
             changes["on_buffer_full"] = req.on_buffer_full
+        if req.evidence_keep_packets is not None:
+            changes["evidence_keep_packets"] = req.evidence_keep_packets
         try:
             lane = mgr.configure_lane(req.sender_ip, req.source_id, **changes)
             lane.config.validate()
+            lane.trim_evidence()
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True, "lane": lane.snapshot()}
@@ -196,6 +205,79 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
         return mgr.state_snapshot()
 
     # ------------------------------------------------------------------
+    # per-packet review evidence (逐包复核)
+    # ------------------------------------------------------------------
+    def _evidence_miss(payload: Dict[str, Any], status: int = 404) -> JSONResponse:
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.get("/api/evidence/{sender_ip}/{source_id}", tags=["evidence"])
+    async def evidence_index(sender_ip: str, source_id: int) -> Dict[str, Any]:
+        """Index of the packets whose review evidence is still retained."""
+        index = mgr.evidence_index(sender_ip, source_id)
+        if index is None:
+            raise HTTPException(
+                404,
+                f"lane {sender_ip}:{source_id} not found; no evidence was retained",
+            )
+        return {
+            "sender_ip": sender_ip,
+            "source_id": source_id,
+            "query": {"sender_ip": sender_ip, "source_id": source_id},
+            **index,
+        }
+
+    @app.get(
+        "/api/evidence/{sender_ip}/{source_id}/{seq}",
+        tags=["evidence"],
+        summary="按发送方 IP + Source ID + 包号(NetFlow v9 Sequence)查逐包复核证据",
+    )
+    async def evidence_by_seq(sender_ip: str, source_id: int, seq: int) -> Any:
+        """Return the complete frozen adjudication of one decoded packet.
+
+        The response includes, per Data FlowSet: the exact template field
+        definitions and the packet seq where that template version lived
+        (frozen at decode time, so later template reversion does not change
+        old evidence), and per record its UDP-payload start offset, raw
+        bytes, ingress interface and counted bytes. Unmetered Data FlowSets
+        carry their own machine-readable reason; one packet may contain both
+        metered and unmetered FlowSets.
+        """
+        lane, evidence = mgr.get_evidence(sender_ip, source_id, seq)
+        query = {"sender_ip": sender_ip, "source_id": source_id, "seq": seq}
+        if lane is None:
+            return _evidence_miss({
+                "found": False,
+                "reason": "lane_not_found",
+                "query": query,
+                "hint": (
+                    "该 (发送方 IP, Source ID) 车道不存在：可能从未收到报文，"
+                    "或已被 DELETE /api/lanes 或 /api/reset 清除。"
+                ),
+            })
+        if evidence is None:
+            index = lane.evidence_index()
+            return _evidence_miss({
+                "found": False,
+                "reason": "evidence_not_retained",
+                "query": query,
+                "retention": {
+                    "evidence_keep_packets": index["evidence_keep_packets"],
+                    "retained_count": index["retained_count"],
+                    "retained_sequences": index["sequences"],
+                },
+                "hint": (
+                    "未留证：每路只按解码顺序保留最近 N 个进入按序解码的数据包证据"
+                    f"（当前 N={index['evidence_keep_packets']}）。该包可能已被淘汰，"
+                    "或属于重复/迟到/主动丢弃/仍在乱序暂存而从未进入按序解码。"
+                    "可在 PUT /api/lanes/config 设置 evidence_keep_packets 调大 N。"
+                ),
+            })
+        # ``evidence`` is a fully materialised, immutable-at-capture dict;
+        # returning it directly hands the complete hit to the caller even
+        # while newer packets keep arriving and trimming the deque.
+        return {"found": True, "query": query, "evidence": evidence}
+
+    # ------------------------------------------------------------------
     # real-UDP sample scenarios
     # ------------------------------------------------------------------
     @app.get("/api/simulate/scenarios", tags=["simulate"])
@@ -225,7 +307,12 @@ def create_app(manager: Optional[LaneManager] = None) -> FastAPI:
 
         # Scenario-specific lane config, overridden by explicit request.
         config_changes: Dict[str, Any] = dict(plan.config)
-        for field_name in ("gap_timeout_seconds", "max_buffer_packets", "on_buffer_full"):
+        for field_name in (
+            "gap_timeout_seconds",
+            "max_buffer_packets",
+            "on_buffer_full",
+            "evidence_keep_packets",
+        ):
             value = getattr(req, field_name)
             if value is not None:
                 config_changes[field_name] = value

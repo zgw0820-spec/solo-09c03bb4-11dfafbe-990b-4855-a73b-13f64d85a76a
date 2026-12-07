@@ -122,8 +122,8 @@ def main() -> int:
         print(f"server healthy at {BASE} (udp {UDP_PORT})\n")
 
         status, catalog = http("GET", "/api/simulate/scenarios")
-        check("scenario catalog lists 9 scenarios",
-              status == 200 and len(catalog.get("scenarios", [])) == 9,
+        check("scenario catalog lists 13 scenarios",
+              status == 200 and len(catalog.get("scenarios", [])) == 13,
               str(catalog)[:300])
 
         # 1) ordered -------------------------------------------------------
@@ -241,6 +241,137 @@ def main() -> int:
               str(lane.get("unmetered_reasons")))
         check("mixed bytes = 3000", accts.get(10, {}).get("confirmed_bytes") == 3000,
               str(accts.get(10)))
+
+        # 9b) per-packet review evidence: template revision ---------------
+        r = run_scenario("template_revision", source_id=880101)
+        check("evidence revision settled", r["settled"],
+              f"elapsed={r.get('settle_elapsed_seconds')}")
+        status, ev_old_resp = http("GET", "/api/evidence/127.0.0.1/880101/2")
+        check("evidence revision old seq2 200", status == 200 and ev_old_resp.get("found"),
+              str(ev_old_resp)[:300])
+        ev_old = ev_old_resp.get("evidence", {})
+        old_fs = ev_old.get("flowsets", [{}])[0]
+        check("evidence old packet frozen v1 fields + birth_seq=1",
+              ev_old.get("disposition") == "metered"
+              and [(f["type"], f["length"]) for f in
+                   old_fs.get("template", {}).get("fields", [])] == [(10, 4), (0, 8)]
+              and old_fs.get("template", {}).get("birth_seq") == 1,
+              str(old_fs.get("template")))
+        old_rec = old_fs.get("records", [{}])[0]
+        check("evidence old record offset/raw/if/bytes",
+              old_rec.get("offset") == 24
+              and old_rec.get("raw_hex") == "0000000a00000000000003e8"
+              and old_rec.get("input_interface") == 10
+              and old_rec.get("counted_bytes") == 1000, str(old_rec))
+        status, ev_new_resp = http("GET", "/api/evidence/127.0.0.1/880101/4")
+        ev_new = ev_new_resp.get("evidence", {})
+        new_fs = ev_new.get("flowsets", [{}])[0]
+        check("evidence new packet v2 fields + birth_seq=3 + two records",
+              status == 200
+              and [(f["type"], f["length"]) for f in
+                   new_fs.get("template", {}).get("fields", [])] == [(10, 4), (0, 4), (1, 4)]
+              and new_fs.get("template", {}).get("birth_seq") == 3
+              and [r["offset"] for r in new_fs.get("records", [])] == [24, 36]
+              and [r["counted_bytes"] for r in new_fs.get("records", [])] == [2000, 3000],
+              str(new_fs)[:400])
+        status, lane_rev = http("GET", "/api/lanes/127.0.0.1/880101")
+        tpl_now = next((t for t in lane_rev.get("templates", []) if t["template_id"] == 256), {})
+        check("live template registry reverted to v2 while old evidence frozen",
+              [f["length"] for f in tpl_now.get("fields", [])] == [4, 4, 4]
+              and tpl_now.get("birth_seq") == 3, str(tpl_now))
+
+        # 9c) same-packet partial accounting -------------------------------
+        r = run_scenario("partial_packet", source_id=880102)
+        check("evidence partial scenario settled", r["settled"])
+        status, ev_part_resp = http("GET", "/api/evidence/127.0.0.1/880102/2")
+        ev_part = ev_part_resp.get("evidence", {})
+        pfs = ev_part.get("flowsets", [])
+        check("evidence partial packet partially_metered with 3 flowsets",
+              status == 200 and ev_part.get("disposition") == "partially_metered"
+              and len(pfs) == 3, str(ev_part)[:300])
+        check("evidence partial per-flowset statuses/reasons",
+              [f["status"] for f in pfs] == ["metered", "unmetered", "unmetered"]
+              and [f["reason_code"] for f in pfs]
+              == [None, "template_missing_input_if_or_in_bytes", "no_template_for_id_257"],
+              str([(f["status"], f["reason_code"]) for f in pfs]))
+        check("evidence partial metered record details",
+              pfs[0].get("offset") == 20
+              and pfs[0]["records"][0].get("offset") == 24
+              and pfs[0]["records"][0].get("raw_hex") == "0000000a00000000000003e8"
+              and pfs[0]["records"][0].get("counted_bytes") == 1000
+              and pfs[1].get("template", {}).get("template_id") == 258
+              and pfs[2].get("template") is None
+              and pfs[2].get("offset") == 44,
+              str(pfs)[:500])
+        check("partial packet accounting only 1000",
+              {a["if_index"]: a["confirmed_bytes"] for a in r["lane"]["interfaces"]} == {10: 1000},
+              str(r["lane"]["interfaces"]))
+
+        # 9d) evidence retention N and not-retained response ----------------
+        r = run_scenario("evidence_retention", source_id=880103)
+        check("evidence retention scenario settled", r["settled"])
+        status, idx_resp = http("GET", "/api/evidence/127.0.0.1/880103")
+        check("evidence index keeps newest 4 seqs [3,4,5,6]",
+              status == 200 and idx_resp.get("evidence_keep_packets") == 4
+              and idx_resp.get("sequences") == [3, 4, 5, 6], str(idx_resp)[:300])
+        status, miss = http("GET", "/api/evidence/127.0.0.1/880103/2")
+        check("evicted seq query -> 404 evidence_not_retained",
+              status == 404 and miss.get("found") is False
+              and miss.get("reason") == "evidence_not_retained", f"status={status}")
+        status, hit6 = http("GET", "/api/evidence/127.0.0.1/880103/6")
+        check("retained seq query -> 200", status == 200 and hit6.get("found") is True)
+        status, miss_lane = http("GET", "/api/evidence/10.255.255.1/880103/1")
+        check("unknown lane evidence -> 404 lane_not_found",
+              status == 404 and miss_lane.get("reason") == "lane_not_found",
+              f"status={status} {str(miss_lane)[:200]}")
+        status, cfg_ev = http("PUT", "/api/lanes/config", {
+            "sender_ip": "10.7.7.7", "source_id": 555, "evidence_keep_packets": 2})
+        check("PUT lane config accepts evidence_keep_packets=2 and index reflects N",
+              status == 200
+              and cfg_ev["lane"]["config"]["evidence_keep_packets"] == 2
+              and cfg_ev["lane"]["evidence"]["evidence_keep_packets"] == 2,
+              str(cfg_ev)[:300])
+        status, _ = http("PUT", "/api/lanes/config", {
+            "sender_ip": "10.7.7.7", "source_id": 555, "evidence_keep_packets": 0})
+        check("evidence_keep_packets=0 rejected 422/400", status in (400, 422),
+              f"status={status}")
+
+        # 9e) live traffic while querying evidence --------------------------
+        r = run_scenario("evidence_live", source_id=880104)
+        check("evidence live scenario settled", r["settled"],
+              f"elapsed={r.get('settle_elapsed_seconds')}")
+        check("evidence live 40 packets -> 40000 bytes",
+              {a["if_index"]: a["confirmed_bytes"] for a in r["lane"]["interfaces"]}
+              .get(10) == 40000, str(r["lane"]["interfaces"]))
+        check("evidence live window last 8 seqs [34..41]",
+              r["lane"]["evidence"]["sequences"] == list(range(34, 42)),
+              str(r["lane"]["evidence"]["sequences"]))
+        status, live_ev = http("GET", "/api/evidence/127.0.0.1/880104/41")
+        check("evidence live last packet seq41 proof counts 1000",
+              status == 200 and live_ev.get("found") is True
+              and live_ev["evidence"]["flowsets"][0]["records"][0]["counted_bytes"] == 1000,
+              str(live_ev)[:300])
+
+        # 9f) template arrives late ("模板补到"): the earlier data packet's
+        #     evidence must keep its at-the-time unmetered verdict ----------
+        r = run_scenario("missing_template", source_id=880105)
+        check("evidence late-template scenario settled", r["settled"])
+        status, late_tpl_old = http("GET", "/api/evidence/127.0.0.1/880105/1")
+        old1 = late_tpl_old.get("evidence", {})
+        check("late-template old data seq1 stays unmetered with no_template reason",
+              status == 200 and old1.get("disposition") == "unmetered"
+              and len(old1.get("flowsets", [])) == 1
+              and old1["flowsets"][0]["status"] == "unmetered"
+              and old1["flowsets"][0]["reason_code"] == "no_template_for_id_256"
+              and old1["flowsets"][0]["template"] is None,
+              str(late_tpl_old)[:300])
+        status, late_tpl_new = http("GET", "/api/evidence/127.0.0.1/880105/3")
+        new3 = late_tpl_new.get("evidence", {})
+        check("late-template later data seq3 metered with template birth_seq=2",
+              status == 200 and new3.get("disposition") == "metered"
+              and new3["flowsets"][0]["template"]["birth_seq"] == 2
+              and new3["flowsets"][0]["records"][0]["counted_bytes"] == 1000,
+              str(late_tpl_new)[:300])
 
         # 10) query endpoints ------------------------------------------------
         status, iface = http("GET", "/api/interfaces")

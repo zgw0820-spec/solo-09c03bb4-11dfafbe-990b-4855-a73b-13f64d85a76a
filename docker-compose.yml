@@ -22,6 +22,8 @@ services:
       BUFFER_FULL_POLICY: "seal_early"   # or "drop_excess"
       SWEEP_INTERVAL_MS: "50"
       LIST_CAP: "5000"
+      # Per-lane per-packet review evidence retention (newest N decoded packets)
+      EVIDENCE_KEEP_PACKETS: "100"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"]
       interval: 10s
@@ -52,3 +54,27 @@ services:
       - "9995"
       - --api-base
       - http://netflow-collector:8000
+
+  # One-shot per-packet evidence demo: triggers the template-revision and
+  # same-packet-partial-accounting scenarios through the collector API (the
+  # collector itself emits real local UDP datagrams to its loopback) and
+  # asserts the review API responses, plus N-retention miss and live-query
+  # completeness checks.
+  #   docker compose --profile evidence run --rm evidence-demo
+  evidence-demo:
+    image: netflow-v9-reconciler:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["evidence"]
+    depends_on:
+      - netflow-collector
+    command:
+      - python
+      - scripts/evidence_demo.py
+      - --api-base
+      - http://netflow-collector:8000
+      - --target-host
+      - "127.0.0.1"
+      - --target-port
+      - "9995"

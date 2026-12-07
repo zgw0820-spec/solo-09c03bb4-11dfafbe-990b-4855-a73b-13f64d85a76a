@@ -61,6 +61,10 @@ class LaneConfig:
     gap_timeout_seconds: float = 2.0
     max_buffer_packets: int = 64
     on_buffer_full: str = POLICY_SEAL_EARLY
+    #: Per-lane evidence retention: keep the newest N packets that entered
+    #: ordered decoding (in decode order). Older per-packet evidence is
+    #: evicted and later queries report ``evidence_not_retained``.
+    evidence_keep_packets: int = 100
 
     def validate(self) -> None:
         if not (0.05 <= self.gap_timeout_seconds <= 86_400):
@@ -69,6 +73,8 @@ class LaneConfig:
             raise ValueError("max_buffer_packets must be between 1 and 100000")
         if self.on_buffer_full not in VALID_POLICIES:
             raise ValueError(f"on_buffer_full must be one of {VALID_POLICIES}")
+        if not (1 <= self.evidence_keep_packets <= 100_000):
+            raise ValueError("evidence_keep_packets must be between 1 and 100000")
 
     def update(self, **changes: Any) -> None:
         for key, value in changes.items():
@@ -207,6 +213,16 @@ class Lane:
 
         self.events: Deque[Dict[str, Any]] = deque(maxlen=200)
 
+        # Per-packet review evidence (逐包复核). One frozen, JSON-safe dict
+        # per datagram that actually entered ordered decoding
+        # (``_process_in_order``), appended in decode order. Only the newest
+        # ``config.evidence_keep_packets`` packets are retained; duplicates,
+        # late arrivals, actively dropped packets and packets still sitting in
+        # the reorder buffer never reach ordered decoding and therefore have
+        # no evidence.
+        self.evidence: Deque[Dict[str, Any]] = deque()
+        self.ordered_decode_count = 0
+
     # ------------------------------------------------------------------
     # small helpers
     # ------------------------------------------------------------------
@@ -314,11 +330,12 @@ class Lane:
         return {"disposition": "buffered", "seq": s}
 
     # ------------------------------------------------------------------
-    # ordered processing
+    # ordered processing + per-packet evidence
     # ------------------------------------------------------------------
     def _process_in_order(self, pkt: Packet, now: float) -> None:
         s = pkt.seq
         self.counters["in_order_packets"] += 1
+        self.ordered_decode_count += 1
 
         # Templates in this packet take effect from this packet on.
         # Ingest all template flowsets first so a template and data
@@ -339,26 +356,100 @@ class Lane:
                         fields=[(f.type, f.length) for f in tpl.fields],
                     )
 
+        # Evidence is produced only here, i.e. only for datagrams released
+        # into strict sequence-order decoding. Each Data FlowSet is adjudicated
+        # independently so one packet can be partially metered.
+        fs_evidence: List[Dict[str, Any]] = []
         packet_metered = False
-        for fs in pkt.flowsets:
+        packet_counted = 0
+        interfaces: set[int] = set()
+        for index_in_packet, fs in enumerate(pkt.flowsets):
             if not isinstance(fs, DataFlowset):
                 continue
-            if self._decode_data_flowset(fs, s):
+            outcome = self._decode_data_flowset(fs, s, pkt, index_in_packet)
+            fs_evidence.append(outcome["evidence"])
+            if outcome["metered"]:
                 packet_metered = True
+                packet_counted += outcome["counted_bytes"]
+                for rec in outcome["evidence"]["records"]:
+                    if rec["counted_bytes"] > 0 and rec["input_interface"] is not None:
+                        interfaces.add(rec["input_interface"])
 
         if packet_metered:
             self.counters["metered_packets"] += 1
 
-    def _decode_data_flowset(self, fs: DataFlowset, seq: int) -> bool:
-        """Decode one data flowset; return True when bytes were confirmed."""
+        self._append_packet_evidence(
+            pkt, now, fs_evidence, packet_metered, packet_counted, sorted(interfaces)
+        )
+
+    @staticmethod
+    def _template_evidence(tpl: TemplateState) -> Dict[str, Any]:
+        """Frozen copy of the template version used for one decode.
+
+        The lane registry keeps only the newest definition per template id;
+        evidence must survive later template supplements/reversions, so the
+        field layout is copied into a plain JSON-safe dict at decode time.
+        """
+        return {
+            "template_id": tpl.template_id,
+            "birth_seq": tpl.birth_seq,
+            "learned_at": tpl.learned_at,
+            "fields": [
+                {"type": f.type, "name": f.name, "length": f.length}
+                for f in tpl.fields
+            ],
+        }
+
+    def _evidence_skeleton(
+        self, fs: DataFlowset, pkt: Packet, index_in_packet: int
+    ) -> Dict[str, Any]:
+        return {
+            "kind": "data",
+            "index_in_packet": index_in_packet,
+            "template_id": fs.template_id,
+            # Byte positions are offsets inside the UDP payload (the raw
+            # NetFlow v9 datagram handed to the collector).
+            "offset": fs.offset,
+            "length": fs.declared_length,
+            "header_length": 4,
+            "body_offset": fs.offset + 4,
+            "raw_hex": pkt.raw[fs.offset:fs.offset + fs.declared_length].hex(),
+            "body_raw_hex": fs.body.hex(),
+            "status": "unmetered",
+            "reason_code": None,
+            "reason_message": None,
+            "reason_detail": None,
+            "seal_boundary": self.seal_boundary,
+            "template": None,
+            "records": [],
+            "record_count": 0,
+            "counted_bytes": 0,
+        }
+
+    def _decode_data_flowset(
+        self, fs: DataFlowset, seq: int, pkt: Packet, index_in_packet: int
+    ) -> Dict[str, Any]:
+        """Decode one data flowset, apply accounting and build its evidence.
+
+        Returns ``{"metered": bool, "counted_bytes": int, "evidence": dict}``.
+        Accounting semantics are unchanged from the previous implementation;
+        the evidence dict is a complete frozen record of this adjudication.
+        """
+        ev = self._evidence_skeleton(fs, pkt, index_in_packet)
         tpl = self.templates.get(fs.template_id)
+
         if tpl is None:
-            self._mark_unmetered(
-                seq,
-                f"no_template_for_id_{fs.template_id}",
-                template_id=fs.template_id,
+            code = f"no_template_for_id_{fs.template_id}"
+            self._mark_unmetered(seq, code, template_id=fs.template_id)
+            ev["reason_code"] = code
+            ev["reason_message"] = (
+                f"no Template FlowSet with template id {fs.template_id} "
+                "has been learned for this lane at decode time"
             )
-            return False
+            return {"metered": False, "counted_bytes": 0, "evidence": ev}
+
+        # Freeze the template actually used before any later redefinition.
+        ev["template"] = self._template_evidence(tpl)
 
         if not self._template_accepted_after_gap(tpl, seq):
             self._mark_unmetered(
@@ -368,7 +459,18 @@ class Lane:
                 birth_seq=tpl.birth_seq,
                 seal_boundary=self.seal_boundary,
             )
-            return False
+            ev["reason_code"] = "template_before_sealed_gap"
+            ev["reason_message"] = (
+                "this data packet is after a sealed gap but references a "
+                f"template whose defining packet seq={tpl.birth_seq} is not "
+                f"strictly after seal boundary seq={self.seal_boundary}; "
+                "the layout may have been redefined across the loss"
+            )
+            ev["reason_detail"] = {
+                "birth_seq": tpl.birth_seq,
+                "seal_boundary": self.seal_boundary,
+            }
+            return {"metered": False, "counted_bytes": 0, "evidence": ev}
 
         field_types = set(tpl.fields and [f.type for f in tpl.fields] or [])
         if nf.FIELD_INPUT_SNMP not in field_types or nf.FIELD_IN_BYTES not in field_types:
@@ -378,27 +480,65 @@ class Lane:
                 template_id=tpl.template_id,
                 field_types=sorted(field_types),
             )
-            return False
+            ev["reason_code"] = "template_missing_input_if_or_in_bytes"
+            ev["reason_message"] = (
+                "template does not contain both INPUT_SNMP (type 10) and "
+                "IN_BYTES (type 0); interface accounting cannot be derived"
+            )
+            ev["reason_detail"] = {"field_types": sorted(field_types)}
+            return {"metered": False, "counted_bytes": 0, "evidence": ev}
 
+        tpl_def = TemplateDef(template_id=tpl.template_id, fields=list(tpl.fields))
         try:
-            records = decode_data_body(fs.body, TemplateDef(
-                template_id=tpl.template_id, fields=list(tpl.fields)
-            ))
+            records = decode_data_body(fs.body, tpl_def)
+            rec_len = nf.record_length(tpl_def)
         except nf.NetFlowParseError as exc:
             self._mark_unmetered(seq, f"decode_error:{exc}", template_id=fs.template_id)
-            return False
+            ev["reason_code"] = "decode_error"
+            ev["reason_message"] = str(exc)
+            return {"metered": False, "counted_bytes": 0, "evidence": ev}
 
         if not records:
             self._mark_unmetered(seq, "empty_data_flowset", template_id=fs.template_id)
-            return False
+            ev["reason_code"] = "empty_data_flowset"
+            ev["reason_message"] = "data flowset contains zero records"
+            return {"metered": False, "counted_bytes": 0, "evidence": ev}
 
+        record_evs: List[Dict[str, Any]] = []
         accounted = False
-        for rec in records:
+        counted_total = 0
+        for i, rec in enumerate(records):
+            # Absolute offset of this record's bytes inside the UDP payload:
+            # flowset header (4) + record slot i * fixed record length.
+            rec_offset = fs.offset + 4 + i * rec_len
+            rec_raw = fs.body[i * rec_len:(i + 1) * rec_len]
             if_index = rec.get(nf.FIELD_INPUT_SNMP)
             in_bytes = rec.get(nf.FIELD_IN_BYTES, 0)
+
+            rec_ev: Dict[str, Any] = {
+                "index": i,
+                "offset": rec_offset,
+                "length": rec_len,
+                "raw_hex": rec_raw.hex(),
+                "fields": [
+                    {
+                        "type": spec.type,
+                        "name": spec.name,
+                        "length": spec.length,
+                        "value": rec.get(spec.type),
+                    }
+                    for spec in tpl.fields
+                ],
+                "input_interface": if_index,
+                "in_bytes": in_bytes,
+                "counted_bytes": 0,
+            }
+
             if if_index is None:
                 self._mark_unmetered(seq, "record_without_input_interface")
+                record_evs.append(rec_ev)
                 continue
+
             acct = self.interfaces.get(if_index)
             if acct is None:
                 acct = InterfaceAccount(
@@ -413,8 +553,112 @@ class Lane:
             acct.last_seq = seq
             if nf.FIELD_IN_PKTS in rec:
                 acct.confirmed_packets += rec[nf.FIELD_IN_PKTS]
+
+            rec_ev["counted_bytes"] = in_bytes
             accounted = True
-        return accounted
+            counted_total += in_bytes
+            record_evs.append(rec_ev)
+
+        ev["records"] = record_evs
+        ev["record_count"] = len(record_evs)
+        ev["counted_bytes"] = counted_total
+        if accounted:
+            ev["status"] = "metered"
+        else:
+            ev["status"] = "unmetered"
+            ev["reason_code"] = "no_accountable_record"
+            ev["reason_message"] = "every record lacked an input interface index"
+        return {"metered": accounted, "counted_bytes": counted_total, "evidence": ev}
+
+    def _append_packet_evidence(
+        self,
+        pkt: Packet,
+        now: float,
+        fs_evidence: List[Dict[str, Any]],
+        packet_metered: bool,
+        packet_counted: int,
+        interfaces: List[int],
+    ) -> None:
+        metered_fs = sum(1 for f in fs_evidence if f["status"] == "metered")
+        unmetered_fs = len(fs_evidence) - metered_fs
+        if not fs_evidence:
+            # Template-only / Options-only / reserved-flowset datagram: it
+            # entered ordered decoding and is evidenced, but carries no Data
+            # FlowSet to adjudicate.
+            disposition = "no_data_flowset"
+        elif metered_fs and unmetered_fs:
+            disposition = "partially_metered"
+        elif metered_fs:
+            disposition = "metered"
+        else:
+            disposition = "unmetered"
+
+        evidence = {
+            "schema": "netflow-evidence/v1",
+            "sender_ip": self.sender_ip,
+            "source_id": self.source_id,
+            "seq": pkt.seq,
+            "decode_order": self.ordered_decode_count,
+            "captured_at": now,
+            "captured_at_unix": time.time(),
+            "packet": {
+                "version": pkt.version,
+                "v9_count": pkt.count,
+                "uptime_ms": pkt.uptime_ms,
+                "unix_seconds": pkt.unix_seconds,
+                "seq": pkt.seq,
+                "source_id": pkt.source_id,
+                "udp_payload_length": len(pkt.raw),
+            },
+            # Full original UDP payload so the packet can be re-inspected
+            # offline (e.g. pasted into Wireshark as a NetFlow v9 payload).
+            "raw_hex": pkt.raw.hex(),
+            "disposition": disposition,
+            "metered_flowset_count": metered_fs,
+            "unmetered_flowset_count": unmetered_fs,
+            "counted_bytes_total": packet_counted,
+            "input_interfaces": interfaces,
+            "flowsets": fs_evidence,
+        }
+        self.evidence.append(evidence)
+        self._trim_evidence()
+
+    def _trim_evidence(self) -> None:
+        cap = self.config.evidence_keep_packets
+        while len(self.evidence) > cap:
+            self.evidence.popleft()
+
+    def trim_evidence(self) -> None:
+        """Enforce the current configured N (call after shrinking config)."""
+        self._trim_evidence()
+
+    def evidence_index(self) -> Dict[str, Any]:
+        return {
+            "evidence_keep_packets": self.config.evidence_keep_packets,
+            "retained_count": len(self.evidence),
+            "sequences": [ev["seq"] for ev in self.evidence],
+            "packets": [
+                {
+                    "seq": ev["seq"],
+                    "decode_order": ev["decode_order"],
+                    "captured_at": ev["captured_at"],
+                    "disposition": ev["disposition"],
+                    "udp_payload_length": ev["packet"]["udp_payload_length"],
+                    "metered_flowsets": ev["metered_flowset_count"],
+                    "unmetered_flowsets": ev["unmetered_flowset_count"],
+                    "counted_bytes_total": ev["counted_bytes_total"],
+                    "input_interfaces": ev["input_interfaces"],
+                }
+                for ev in self.evidence
+            ],
+        }
+
+    def get_evidence(self, seq: int) -> Optional[Dict[str, Any]]:
+        """Return the frozen evidence dict for ``seq`` if still retained."""
+        for ev in reversed(self.evidence):
+            if ev["seq"] == seq:
+                return ev
+        return None
 
     def _template_accepted_after_gap(self, tpl: TemplateState, packet_seq: int) -> bool:
         """The post-seal template rule.
@@ -609,6 +853,7 @@ class Lane:
             "interfaces": [acct.to_dict() for acct in sorted(
                 self.interfaces.values(), key=lambda a: a.if_index
             )],
+            "evidence": self.evidence_index(),
             "last_seal": self.last_seal,
             "recent_events": list(self.events)[-30:],
         }
@@ -661,7 +906,20 @@ class LaneManager:
             })
         else:
             lane.config.update(**changes)
+            lane.trim_evidence()
         return lane
+
+    def evidence_index(self, sender_ip: str, source_id: int) -> Optional[Dict[str, Any]]:
+        lane = self.get_lane(sender_ip, source_id)
+        return lane.evidence_index() if lane is not None else None
+
+    def get_evidence(
+        self, sender_ip: str, source_id: int, seq: int
+    ) -> Tuple[Optional[Lane], Optional[Dict[str, Any]]]:
+        lane = self.get_lane(sender_ip, source_id)
+        if lane is None:
+            return None, None
+        return lane, lane.get_evidence(seq)
 
     def remove_lane(self, sender_ip: str, source_id: int) -> bool:
         return self.lanes.pop(self.key(sender_ip, source_id), None) is not None
